@@ -1,7 +1,12 @@
-name: Build Docker image when feedland npm updates
+name: Build Docker image when feedland or daveappserver npm updates
 
 on:
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Build and push even if no npm version changed"
+        type: boolean
+        default: false
   schedule:
     # Every 6 hours (adjust as you like)
     - cron: "0 */6 * * *"
@@ -31,18 +36,23 @@ jobs:
           LATEST="$(npm view feedland version)"
           echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
 
+          # daveappserver is a dependency of feedland and carries security fixes of its own,
+          # so track the version a fresh install would resolve (newest one within feedland's range).
+          RANGE="$(npm view "feedland@$LATEST" dependencies.daveappserver)"
+          DAVE="$(npm view "daveappserver@$RANGE" version --json | node -p 'const v = JSON.parse(require("fs").readFileSync(0, "utf8")); [].concat(v).pop()')"
+          echo "dave=$DAVE" >> "$GITHUB_OUTPUT"
+
           FILE=".feedland-npm-version"
-          if [[ -f "$FILE" ]]; then
-            CURRENT="$(cat "$FILE")"
-          else
-            CURRENT=""
-          fi
+          DAVEFILE=".daveappserver-npm-version"
+          CURRENT="$(cat "$FILE" 2>/dev/null || true)"
+          CURRENTDAVE="$(cat "$DAVEFILE" 2>/dev/null || true)"
 
           echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
 
-          if [[ "$LATEST" != "$CURRENT" ]]; then
+          if [[ "$LATEST" != "$CURRENT" || "$DAVE" != "$CURRENTDAVE" || "${{ inputs.force }}" == "true" ]]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
             echo "$LATEST" > "$FILE"
+            echo "$DAVE" > "$DAVEFILE"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
@@ -54,9 +64,12 @@ jobs:
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add .feedland-npm-version
-          git commit -m "chore: bump feedland npm version to ${{ steps.check.outputs.latest }}"
-          git push
+          git add .feedland-npm-version .daveappserver-npm-version
+          # a forced rebuild with unchanged versions has nothing to commit
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: bump feedland to ${{ steps.check.outputs.latest }}, daveappserver to ${{ steps.check.outputs.dave }}"
+            git push
+          fi
 
       - name: Log in to Docker Hub
         if: steps.check.outputs.changed == 'true'
@@ -74,6 +87,7 @@ jobs:
           tags: |
             type=raw,value=latest
             type=raw,value=${{ steps.check.outputs.latest }}
+            type=raw,value=${{ steps.check.outputs.latest }}-dave${{ steps.check.outputs.dave }}
 
       - name: Set up QEMU
         if: steps.check.outputs.changed == 'true'
